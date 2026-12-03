@@ -2562,12 +2562,18 @@ static size_t ZSTD_resetCCtx_usingCDict(ZSTD_CCtx* cctx,
                 (unsigned)pledgedSrcSize);
 
     if (ZSTD_shouldAttachDict(cdict, params, pledgedSrcSize)) {
-        return ZSTD_resetCCtx_byAttachingCDict(
-            cctx, cdict, *params, pledgedSrcSize, zbuff);
+        FORWARD_IF_ERROR(ZSTD_resetCCtx_byAttachingCDict(
+            cctx, cdict, *params, pledgedSrcSize, zbuff), "");
     } else {
-        return ZSTD_resetCCtx_byCopyingCDict(
-            cctx, cdict, *params, pledgedSrcSize, zbuff);
+        FORWARD_IF_ERROR(ZSTD_resetCCtx_byCopyingCDict(
+            cctx, cdict, *params, pledgedSrcSize, zbuff), "");
     }
+
+    /* A byRef CDict's window still points into the caller's buffer, which may be
+     * adjacent to the input : same non-determinism as refPrefix. No-op when attached. */
+    cctx->blockState.matchState.forceNonContiguous = params->deterministicRefPrefix;
+
+    return 0;
 }
 
 #define ZSTD_ROWSIZE 16
@@ -7600,7 +7606,7 @@ size_t convertSequences_noRepcodes(
 
     if (nbSequences > 3) {
         static const ZSTD_ALIGNED(16) U32 constAddition[4] = {
-            ZSTD_REP_NUM, 0, -MINMATCH, 0
+            ZSTD_REP_NUM, 0, (U32)-MINMATCH, 0
         };
         static const ZSTD_ALIGNED(16) U8 constMask[16] = {
             0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 18, 19, 20, 21, 24, 25

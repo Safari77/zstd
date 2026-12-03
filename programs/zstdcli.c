@@ -276,7 +276,7 @@ static void usageAdvanced(const char* programName)
     DISPLAYOUT("Advanced decompression options:\n");
     DISPLAYOUT("  -l                            Print information about Zstandard-compressed files.\n");
     DISPLAYOUT("  --test                        Test compressed file integrity.\n");
-    DISPLAYOUT("  -M#                           Set the memory usage limit to # megabytes.\n");
+    DISPLAYOUT("  -M#                           Set the memory usage limit to # bytes (e.g. `-M256MB`).\n");
 # if ZSTD_SPARSE_DEFAULT
     DISPLAYOUT("  --[no-]sparse                 Enable sparse mode. [Default: Enabled for files, disabled for STDOUT.]\n");
 # else
@@ -305,6 +305,7 @@ static void usageAdvanced(const char* programName)
     DISPLAYOUT("  -o NAME                       Use NAME as dictionary name. [Default: %s]\n", g_defaultDictName);
     DISPLAYOUT("  --maxdict=#                   Limit dictionary to specified size #. [Default: %u]\n", g_defaultMaxDictSize);
     DISPLAYOUT("  --dictID=#                    Force dictionary ID to #. [Default: Random]\n");
+    DISPLAYOUT("  --raw-dict                    Save a raw dictionary: only its content, without the zstd header.\n");
 #endif
 
 #ifndef ZSTD_NOBENCH
@@ -788,6 +789,7 @@ static void printActualCParams(const char* filename, const char* dictFileName, i
 /* Environment variables for parameter setting */
 #define ENV_CLEVEL "ZSTD_CLEVEL"
 #define ENV_NBWORKERS "ZSTD_NBTHREADS"    /* takes lower precedence than directly specifying -T# in the CLI */
+#define ENV_MEMLIMIT "ZSTD_MEMORY"        /* takes lower precedence than -M#, --memory=# or --long=# in the CLI */
 
 /* pick up environment variable */
 static int init_cLevel(void) {
@@ -839,6 +841,26 @@ static unsigned init_nbWorkers(unsigned defaultNbWorkers) {
     (void)defaultNbWorkers;
     return 1;
 #endif
+}
+
+/* same syntax as --memory=# */
+static unsigned init_memLimit(unsigned defaultMemLimit) {
+    const char* const env = getenv(ENV_MEMLIMIT);
+    if (env != NULL) {
+        const char* ptr = env;
+        if ((*ptr>='0') && (*ptr<='9')) {
+            unsigned memLimit;
+            if (readU32FromCharChecked(&ptr, &memLimit)) {
+                DISPLAYLEVEL(2, "Ignore environment variable setting %s=%s: numeric value too large \n", ENV_MEMLIMIT, env);
+                return defaultMemLimit;
+            } else if (*ptr == 0) {
+                return memLimit ? memLimit : defaultMemLimit;  /* 0 means default, as with --memory=0 */
+            }
+        }
+        DISPLAYLEVEL(2, "Ignore environment variable setting %s=%s: not a valid memory size \n", ENV_MEMLIMIT, env);
+    }
+
+    return defaultMemLimit;
 }
 
 #define NEXT_FIELD(ptr) {         \
@@ -933,6 +955,7 @@ int main(int argCount, const char* argv[])
     const char* suffix = ZSTD_EXTENSION;
     unsigned maxDictSize = g_defaultMaxDictSize;
     unsigned dictID = 0;
+    int rawDict = 0;
     size_t streamSrcSize = 0;
     size_t targetCBlockSize = 0;
     size_t srcSizeHint = 0;
@@ -1024,6 +1047,7 @@ int main(int argCount, const char* argv[])
                 if (!strcmp(argument, "--no-asyncio")) { FIO_setAsyncIOFlag(prefs, 0); continue;}
                 if (!strcmp(argument, "--train")) { operation=zom_train; if (outFileName==NULL) outFileName=g_defaultDictName; continue; }
                 if (!strcmp(argument, "--no-dictID")) { FIO_setDictIDFlag(prefs, 0); continue; }
+                if (!strcmp(argument, "--raw-dict")) { rawDict = 1; continue; }
                 if (!strcmp(argument, "--keep")) { removeSrcFile=0; continue; }
                 if (!strcmp(argument, "--rm")) { removeSrcFile=1; continue; }
                 if (!strcmp(argument, "--priority=rt")) { setRealTimePrio = 1; continue; }
@@ -1384,7 +1408,12 @@ int main(int argCount, const char* argv[])
     g_utilDisplayLevel = g_displayLevel;
 
 #ifdef UTIL_HAS_CREATEFILELIST
-    if (!followLinks) {
+    /* Explicit input links are safe for operations that don't write files.
+     * Keep followLinks unchanged so recursive traversal still skips links. */
+    if (!followLinks
+     && ( recursive
+       || ( (outFileName == NULL || strcmp(outFileName, stdoutmark) != 0)
+         && operation != zom_test && operation != zom_list ) ) ) {
         unsigned u, fileNamesNb;
         unsigned const nbFilenames = (unsigned)filenames->tableSize;
         for (u=0, fileNamesNb=0; u<nbFilenames; u++) {
@@ -1504,21 +1533,21 @@ int main(int argCount, const char* argv[])
             int const optimize = !coverParams.k || !coverParams.d;
             coverParams.nbThreads = (unsigned)nbWorkers;
             coverParams.zParams = zParams;
-            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, NULL, &coverParams, NULL, optimize, memLimit);
+            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, NULL, &coverParams, NULL, optimize, memLimit, rawDict);
         } else if (dict == fastCover) {
             int const optimize = !fastCoverParams.k || !fastCoverParams.d;
             fastCoverParams.nbThreads = (unsigned)nbWorkers;
             fastCoverParams.zParams = zParams;
-            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, NULL, NULL, &fastCoverParams, optimize, memLimit);
+            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, NULL, NULL, &fastCoverParams, optimize, memLimit, rawDict);
         } else {
             ZDICT_legacy_params_t dictParams;
             memset(&dictParams, 0, sizeof(dictParams));
             dictParams.selectivityLevel = dictSelect;
             dictParams.zParams = zParams;
-            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, &dictParams, NULL, NULL, 0, memLimit);
+            operationResult = DiB_trainFromFiles(outFileName, maxDictSize, filenames->fileNames, (int)filenames->tableSize, chunkSize, &dictParams, NULL, NULL, 0, memLimit, rawDict);
         }
 #else
-        (void)dictCLevel; (void)dictSelect; (void)dictID;  (void)maxDictSize; /* not used when ZSTD_NODICT set */
+        (void)dictCLevel; (void)dictSelect; (void)dictID;  (void)maxDictSize; (void)rawDict; /* not used when ZSTD_NODICT set */
         DISPLAYLEVEL(1, "training mode not available \n");
         operationResult = 1;
 #endif
@@ -1569,7 +1598,7 @@ int main(int argCount, const char* argv[])
                             "--long=31 for maximum compression. Note that this "
                             "requires high amounts of memory, and the resulting data "
                             "might be rejected by third-party decoders and is "
-                            "therefore only recommended for archival purposes. \n");            
+                            "therefore only recommended for archival purposes. \n");
             cLevel = maxCLevel;
     }   }
 #endif
@@ -1616,7 +1645,7 @@ int main(int argCount, const char* argv[])
     FIO_setMMapDict(prefs, mmapDict);
     if (memLimit == 0) {
         if (compressionParams.windowLog == 0) {
-            memLimit = (U32)1 << g_defaultMaxWindowLog;
+            memLimit = init_memLimit((U32)1 << g_defaultMaxWindowLog);
         } else {
             memLimit = (U32)1 << (compressionParams.windowLog & 31);
     }   }

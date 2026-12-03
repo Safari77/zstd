@@ -3018,6 +3018,31 @@ static unsigned test_sessionReset(unsigned testNb)
     return testNb;
 }
 
+/* Mirrors the slot selection of the DDict hashset in zstd_decompress.c, for a
+ * table of 64 slots. The library hashes the in-memory bytes of the dictID, so
+ * the slot of a given ID depends on the host's endianness. Tests must not
+ * hard-code IDs that collide: find them with this function instead. */
+static size_t FUZ_ddictHashSlot64(U32 dictID)
+{
+    return (size_t)(XXH64(&dictID, sizeof(dictID), 0) & 63);
+}
+
+/* Finds two distinct nonzero dictIDs that fit in one byte (so they can be
+ * patched into a frame header with a 1-byte dictID field) and that both hash
+ * to the last slot (63) of a 64-slot DDict hashset. Returns 0 on success. */
+static int FUZ_findLastSlotCollidingIDs(U32* first, U32* second)
+{
+    U32 id;
+    U32 found = 0;
+    for (id = 1; id < 256; ++id) {
+        if (FUZ_ddictHashSlot64(id) != 63) continue;
+        if (found == 0) *first = id;
+        else *second = id;
+        if (++found == 2) return 0;
+    }
+    return 1;
+}
+
 static void FUZ_mdict_testZeroID(void)
 {
     U32 const zero = 0;
@@ -3028,7 +3053,7 @@ static void FUZ_mdict_testZeroID(void)
     BYTE frame[32], out[32];
     size_t n, r;
     /* Find a nonzero ID in raw dictionary 0's initial 64-slot hash bucket. */
-    while ((XXH64(&id, sizeof(id), 0) & 63) != (XXH64(&zero, sizeof(zero), 0) & 63))
+    while (FUZ_ddictHashSlot64(id) != FUZ_ddictHashSlot64(zero))
         ++id;
     full = FUZ_mdict_createDict(id, 'A');
     n = FUZ_mdict_makeFrame(frame, id, 0);
@@ -4263,6 +4288,56 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
         ZSTD_freeCCtx(cctx);
         ZSTD_freeDCtx(dctx);
+        free(dict);
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
+    DISPLAYLEVEL(3, "test%3i : testing CDict by reference for determinism : ", testNb++);
+    {   /* Same contract as the test above, for a CDict referencing the caller's
+         * buffer. ZSTD_dictForceCopy selects the affected path. */
+        size_t const testSize = 128 KB;
+        ZSTD_CCtx* const cctx = ZSTD_createCCtx();
+        char* const dict = (char*)malloc(2 * testSize);
+        int level;
+
+        if (cctx == NULL || dict == NULL) {
+            DISPLAY("Not enough memory, aborting\n");
+            testResult = 1;
+            goto _end;
+        }
+        RDG_genBuffer(dict, testSize, 0.5, 0.5, seed);
+        RDG_genBuffer(CNBuffer, testSize, 0.6, 0.6, seed);
+        memcpy(dict + testSize, CNBuffer, testSize);
+
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_deterministicRefPrefix, 1));
+        CHECK_Z(ZSTD_CCtx_setParameter(cctx, ZSTD_c_forceAttachDict, ZSTD_dictForceCopy));
+        for (level = 1; level <= 5; ++level) {
+            ZSTD_CDict* const cdict = ZSTD_createCDict_byReference(dict, testSize, level);
+            size_t cSize0;
+            XXH64_hash_t compressedChecksum0;
+
+            if (cdict == NULL) {
+                DISPLAY("Not enough memory, aborting\n");
+                testResult = 1;
+                goto _end;
+            }
+
+            CHECK_Z(ZSTD_CCtx_refCDict(cctx, cdict));
+            cSize = ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, CNBuffer, testSize);
+            CHECK_Z(cSize);
+            cSize0 = cSize;
+            compressedChecksum0 = XXH64(compressedBuffer, cSize, 0);
+
+            CHECK_Z(ZSTD_CCtx_refCDict(cctx, cdict));
+            cSize = ZSTD_compress2(cctx, compressedBuffer, compressedBufferSize, dict + testSize, testSize);
+            CHECK_Z(cSize);
+            ZSTD_freeCDict(cdict);
+
+            if (cSize != cSize0) goto _output_error;
+            if (XXH64(compressedBuffer, cSize, 0) != compressedChecksum0) goto _output_error;
+        }
+
+        ZSTD_freeCCtx(cctx);
         free(dict);
     }
     DISPLAYLEVEL(3, "OK \n");
@@ -5643,6 +5718,18 @@ static int basicUnitTests(U32 const seed, double compressibility)
     }
     DISPLAYLEVEL(3, "OK \n");
 
+    DISPLAYLEVEL(3, "test%3i : skippable frames don't require a dictionary : ", testNb++);
+    {   unsigned magicVariant;
+        for (magicVariant = 0; magicVariant < 16; magicVariant++) {
+            size_t const skippableSize = ZSTD_writeSkippableFrame(
+                                compressedBuffer, compressedBufferSize,
+                                CNBuffer, 10, magicVariant);
+            CHECK_Z(skippableSize);
+            CHECK_EQ(0, ZSTD_getDictID_fromFrame(compressedBuffer, skippableSize));
+        }
+    }
+    DISPLAYLEVEL(3, "OK \n");
+
     /* Dictionary and CCtx Duplication tests */
     {   ZSTD_CCtx* const ctxOrig = ZSTD_createCCtx();
         ZSTD_DCtx* const dctx = ZSTD_createDCtx();
@@ -6721,9 +6808,11 @@ static int basicUnitTests(U32 const seed, double compressibility)
         {
             /* Simplified repro for T283341343 - relies on ASAN to catch OOB read.
              * Original bug: probe does idx &= mask; idx++ -> idx can become 64 OOB.
-             * IDs 3 and 47 both hash XXH64(id) & 63 == 63 (last slot).
-             * Setup: register dict 3 (occupies slot 63), then decompress frame
-             * whose header dictID is patched to 47 (collides to same slot).
+             * Two IDs that both hash to slot 63 (last slot) are searched for,
+             * because the hash depends on endianness (3 and 47 on little-endian).
+             * Setup: register the victim dict (occupies slot 63), then decompress
+             * a frame whose header dictID is patched to the attacker ID (collides
+             * to the same slot).
              * Buggy getDDict reads slot 64 OOB. With ASAN=1 this is reported as
              * heap-buffer-overflow even though glibc would see 0 and return
              * "dictionary mismatch". No custom allocator needed.
@@ -6746,10 +6835,12 @@ static int basicUnitTests(U32 const seed, double compressibility)
             int pos;
             int i;
 
-            victimID = 3;
-            attackerID = 47;
-            victimIdx = XXH64(&victimID, sizeof(victimID), 0) & 63;
-            attackerIdx = XXH64(&attackerID, sizeof(attackerID), 0) & 63;
+            if (FUZ_findLastSlotCollidingIDs(&victimID, &attackerID)) {
+                DISPLAY("no colliding dictIDs found\n");
+                goto _output_error;
+            }
+            victimIdx = FUZ_ddictHashSlot64(victimID);
+            attackerIdx = FUZ_ddictHashSlot64(attackerID);
             if (victimIdx != 63 || attackerIdx != 63) {
                 DISPLAY("hash assumption broken\n");
                 goto _output_error;
@@ -6786,7 +6877,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
                 goto _oob_error2;
             }
 
-            /* Patch dictID in frame header to attackerID (47) */
+            /* Patch dictID in frame header to attackerID */
             frame = (BYTE*)compressedBuffer;
             fhd = frame[4];
             dictIDSizeCode = fhd & 3;
@@ -6830,7 +6921,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
         DISPLAYLEVEL(3, "test%3i : DDict hashset OOB write T283341343 (ASAN) : ", testNb++);
         {
-            /* Write path version of above: same colliding IDs 3 and 47 → slot 63.
+            /* Write path version of above: same colliding IDs → slot 63.
              * Insertion does while(table[idx]!=NULL) { idx&=mask; idx++; }
              * Second insertion with colliding ID should wrap to slot 0, but buggy code
              * writes to slot 64 OOB (8-byte write). With ASAN this is heap-buffer-overflow
@@ -6846,10 +6937,12 @@ static int basicUnitTests(U32 const seed, double compressibility)
             ZSTD_DDict* victimDDict2;
             ZSTD_DDict* attackerDDict2;
 
-            victimID2 = 3;
-            attackerID2 = 47;
-            vIdx2 = XXH64(&victimID2, sizeof(victimID2), 0) & 63;
-            aIdx2 = XXH64(&attackerID2, sizeof(attackerID2), 0) & 63;
+            if (FUZ_findLastSlotCollidingIDs(&victimID2, &attackerID2)) {
+                DISPLAY("no colliding dictIDs found for write test\n");
+                goto _output_error;
+            }
+            vIdx2 = FUZ_ddictHashSlot64(victimID2);
+            aIdx2 = FUZ_ddictHashSlot64(attackerID2);
             if (vIdx2 != 63 || aIdx2 != 63) {
                 DISPLAY("hash assumption broken for write test\n");
                 goto _output_error;
