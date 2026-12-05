@@ -213,6 +213,20 @@ int UTIL_isRegularFile(const char* infilename);
 int UTIL_isDirectory(const char* infilename);
 int UTIL_isSameFile(const char* file1, const char* file2);
 int UTIL_isSameFileStat(const char* file1, const char* file2, const stat_t* file1Stat, const stat_t* file2Stat);
+
+/* A saved file identity : device and inode on POSIX, volume serial number
+ * and file index on Windows. An invalid or absent identity imposes no
+ * additional check. */
+typedef struct {
+    U64 device;
+    U64 inode;
+    int valid;
+} UTIL_fileIdentity_t;
+/* Windows stat_t carries no file identity : there, UTIL_isSameFileIdentity()
+ * imposes no check, and UTIL_isSameOpenedFileIdentity() reads the identity
+ * of the file open as `fd` from its handle. */
+int UTIL_isSameFileIdentity(const UTIL_fileIdentity_t* expected, const stat_t* actual);
+int UTIL_isSameOpenedFileIdentity(const UTIL_fileIdentity_t* expected, int fd, const stat_t* fdStat);
 int UTIL_isCompressedFile(const char* infilename, const char *extensionList[]);
 int UTIL_isLink(const char* infilename);
 int UTIL_isFIFO(const char* infilename);
@@ -271,6 +285,7 @@ char* UTIL_createMirroredDestDirName(const char* srcFileName, const char* outDir
 
 typedef struct
 {   const char** fileNames;
+    UTIL_fileIdentity_t* fileIdentities; /* optional, parallel to fileNames */
     char* buf;            /* fileNames are stored in this buffer (or are read-only) */
     size_t tableSize;     /* nb of fileNames */
     size_t tableCapacity;
@@ -311,8 +326,10 @@ UTIL_mergeFileNamesTable(FileNamesTable* table1, FileNamesTable* table2);
  *  read names from @fnt, and expand those corresponding to directories
  *  update @fnt, now containing only file names,
  *  note : in case of error, @fnt[0] is NULL
+ * @return : nb of entries found in directories and ignored :
+ *           non-regular files (fifo, socket, device), or entries that cannot be stat()-ed
  */
-void UTIL_expandFNT(FileNamesTable** fnt, int followLinks);
+size_t UTIL_expandFNT(FileNamesTable** fnt, int followLinks);
 
 /*! UTIL_createFNT_fromROTable() :
  *  copy the @filenames pointer table inside the returned object.
@@ -361,6 +378,11 @@ void UTIL_refFilename(FileNamesTable* fnt, const char* filename);
 /*! UTIL_createExpandedFNT() :
  *  read names from @filenames, and expand those corresponding to directories.
  *  links are followed or not depending on @followLinks directive.
+ *  fileIdentities records the selected files. Consumers must check
+ *  these identities against the files actually opened, before reading them.
+ *  Directory-relative traversal is used where available; no descriptors are
+ *  retained in the returned table. A consumer using identities must preserve
+ *  their association when reordering names.
  * @return : an expanded FileNamesTable*, where each name is a file
  *        or NULL in case of error
  */

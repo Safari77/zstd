@@ -514,6 +514,7 @@ struct FIO_ctx_s {
 
     /* file i/o info */
     int nbFilesTotal;
+    const UTIL_fileIdentity_t* fileIdentities;
     int hasStdinInput;
     int hasStdoutOutput;
 
@@ -590,6 +591,7 @@ FIO_ctx_t* FIO_createContext(void)
     ret->hasStdinInput = 0;
     ret->hasStdoutOutput = 0;
     ret->nbFilesTotal = 1;
+    ret->fileIdentities = NULL;
     ret->nbFilesProcessed = 0;
     ret->totalBytesInput = 0;
     ret->totalBytesOutput = 0;
@@ -766,13 +768,11 @@ void FIO_setHasStdoutOutput(FIO_ctx_t* const fCtx, int value) {
     fCtx->hasStdoutOutput = value;
 }
 
-void FIO_setNbFilesTotal(FIO_ctx_t* const fCtx, int value)
-{
-    fCtx->nbFilesTotal = value;
-}
-
-void FIO_determineHasStdinInput(FIO_ctx_t* const fCtx, const FileNamesTable* const filenames) {
+void FIO_setInputFiles(FIO_ctx_t* const fCtx, const FileNamesTable* filenames) {
     size_t i = 0;
+    fCtx->nbFilesTotal = (int)filenames->tableSize;
+    fCtx->fileIdentities = filenames->fileIdentities;
+    fCtx->hasStdinInput = 0;
     for ( ; i < filenames->tableSize; ++i) {
         if (!strcmp(stdinmark, filenames->fileNames[i])) {
             fCtx->hasStdinInput = 1;
@@ -828,9 +828,12 @@ static int FIO_removeFile(int dir, const char* path, const stat_t* expected)
  *  condition : `srcFileName` must be non-NULL.
  *  optional: `prefs` may be NULL.
  *  `dir` is the source's parent descriptor, or -1 if unbound.
+ *  `expected` is the optional identity selected during recursive expansion.
  * @result : FILE* to `srcFileName`, or NULL if it fails */
 static FILE* FIO_openSrcFile(const FIO_prefs_t* const prefs, int dir,
-                             const char* srcFileName, stat_t* statbuf)
+                             const char* srcFileName,
+                             const UTIL_fileIdentity_t* expected,
+                             stat_t* statbuf)
 {
     int allowBlockDevices = prefs != NULL ? prefs->allowBlockDevices : 0;
     assert(srcFileName != NULL);
@@ -845,6 +848,11 @@ static FILE* FIO_openSrcFile(const FIO_prefs_t* const prefs, int dir,
     if (!UTIL_statInDir(dir, srcFileName, statbuf)) {
         DISPLAYLEVEL(1, "zstd: can't stat %s : %s -- ignored \n",
                         srcFileName, strerror(errno));
+        return NULL;
+    }
+
+    if (!UTIL_isSameFileIdentity(expected, statbuf)) {
+        DISPLAYLEVEL(1, "zstd: %s changed while opening -- ignored\n", srcFileName);
         return NULL;
     }
 
@@ -874,7 +882,8 @@ static FILE* FIO_openSrcFile(const FIO_prefs_t* const prefs, int dir,
             }
             /* The pathname may have been replaced since UTIL_stat(). Never read
              * a different file or copy the old file's permissions to its output. */
-            if (!UTIL_isSameFileStat(srcFileName, srcFileName, statbuf, &openedStat)) {
+            if (!UTIL_isSameFileStat(srcFileName, srcFileName, statbuf, &openedStat)
+             || !UTIL_isSameOpenedFileIdentity(expected, fd, &openedStat)) {
                 DISPLAYLEVEL(1, "zstd: %s changed while opening -- ignored\n", srcFileName);
                 fclose(f);
                 return NULL;
@@ -1555,6 +1564,8 @@ static cRess_t FIO_createCResources(FIO_prefs_t* const prefs,
 #endif
     /* dictionary */
     if (prefs->patchFromMode) {
+        /* the pre-splitter makes patches larger */
+        CHECK( ZSTD_CCtx_setParameter(ress.cctx, ZSTD_c_blockSplitterLevel, 1 /* no split */) );
         CHECK( ZSTD_CCtx_refPrefix(ress.cctx, ress.dict.dictBuffer, ress.dict.dictBufferSize) );
     } else {
         CHECK( ZSTD_CCtx_loadDictionary_byReference(ress.cctx, ress.dict.dictBuffer, ress.dict.dictBufferSize) );
@@ -2175,13 +2186,14 @@ FIO_compressFilename_internal(FIO_ctx_t* const fCtx,
  *  Manages source removal (--rm) and file permissions transfer.
  *  note : ress.srcFile must be != NULL,
  *  so reach this function through FIO_compressFilename_srcFile().
+ *  dstDir is borrowed from the caller and remains open for this operation.
  *  @return : 0 : compression completed correctly,
  *            1 : pb
  */
 static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
                                         FIO_prefs_t* const prefs,
                                         cRess_t* ress,
-                                        int srcDir,
+                                        int dstDir,
                                         const char* dstFileName,
                                         const char* srcFileName,
                                         const stat_t* srcFileStat,
@@ -2193,7 +2205,6 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
     int dstFd = -1;
     stat_t dstFileStat;
     int dstFileStatValid = 0;
-    int dstDir = -1;
     const stat_t* const openedSrcStat = strcmp(srcFileName, stdinmark)
                                      ? srcFileStat : NULL;
     U64 const fileSize = openedSrcStat != NULL
@@ -2210,11 +2221,9 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
 
         closeDstFile = 1;
         DISPLAYLEVEL(6, "FIO_compressFilename_dstFile: opening dst: %s \n", dstFileName);
-        if (strcmp(dstFileName, stdoutmark))
-            dstDir = UTIL_openParentDir(dstFileName, srcDir, srcFileName);
         {
             FILE *dstFile = FIO_openDstFile(fCtx, prefs, dstDir, srcFileName, openedSrcStat, dstFileName, dstFileInitialPermissions);
-            if (dstFile==NULL) goto cleanup;
+            if (dstFile==NULL) return 1;
             dstFd = fileno(dstFile);
             /* identity of the file just created : on failure, remove only that one */
             if (strcmp(dstFileName, stdoutmark))
@@ -2251,8 +2260,6 @@ static int FIO_compressFilename_dstFile(FIO_ctx_t* const fCtx,
         }
     }
 
-cleanup:
-    UTIL_closeParentDir(dstDir, srcDir);
     return result;
 }
 
@@ -2392,6 +2399,7 @@ FIO_compressFilename_srcFile(FIO_ctx_t* const fCtx,
     FILE* srcFile;
     stat_t srcFileStat;
     int srcDir = -1;
+    int dstDir = -1;
     DISPLAYLEVEL(6, "FIO_compressFilename_srcFile: %s \n", srcFileName);
 
     if (strcmp(srcFileName, stdinmark)) {
@@ -2421,14 +2429,19 @@ FIO_compressFilename_srcFile(FIO_ctx_t* const fCtx,
         return 0;
     }
 
+    /* Bind both parents before opening a potentially blocking source. */
     if (strcmp(srcFileName, stdinmark))
         srcDir = UTIL_openParentDir(srcFileName, -1, NULL);
-    srcFile = FIO_openSrcFile(prefs, srcDir, srcFileName, &srcFileStat);
+    if (ress->io.dstFile == NULL && strcmp(dstFileName, stdoutmark))
+        dstDir = UTIL_openParentDir(dstFileName, srcDir, srcFileName);
+    srcFile = FIO_openSrcFile(prefs, srcDir, srcFileName,
+                             fCtx->fileIdentities == NULL ? NULL : &fCtx->fileIdentities[fCtx->currFileIdx],
+                             &srcFileStat);
     if (srcFile == NULL) goto cleanup;
 
     FIO_SyncCompressIO_setSrc(&ress->io, srcFile);
     result = FIO_compressFilename_dstFile(
-            fCtx, prefs, ress, srcDir,
+            fCtx, prefs, ress, dstDir,
             dstFileName, srcFileName,
             &srcFileStat, compressionLevel);
     FIO_SyncCompressIO_clearSrc(&ress->io);
@@ -2451,6 +2464,7 @@ FIO_compressFilename_srcFile(FIO_ctx_t* const fCtx,
             EXM_THROW(1, "zstd: %s: %s", srcFileName, strerror(errno));
     }
 cleanup:
+    UTIL_closeParentDir(dstDir, srcDir);
     UTIL_closeParentDir(srcDir, -1);
     return result;
 }
@@ -3215,13 +3229,14 @@ static int FIO_decompressFrames(FIO_ctx_t* const fCtx,
 /** FIO_decompressDstFile() :
     open `dstFileName`, or pass-through if writeCtx's file is already != 0,
     then start decompression process (FIO_decompressFrames()).
+    dstDir is borrowed from the caller and remains open for this operation.
     @return : 0 : OK
               1 : operation aborted
 */
 static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
                                  FIO_prefs_t* const prefs,
                                  dRess_t ress,
-                                 int srcDir,
+                                 int dstDir,
                                  const char* dstFileName,
                                  const char* srcFileName,
                                  const stat_t* srcFileStat)
@@ -3232,7 +3247,6 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
     int dstFd = 0;
     stat_t dstFileStat;
     int dstFileStatValid = 0;
-    int dstDir = -1;
 
     if ((AIO_WritePool_getFile(ress.writeCtx) == NULL) && (prefs->testMode == 0)) {
         FILE *dstFile;
@@ -3246,12 +3260,10 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
 
         releaseDstFile = 1;
 
-        if (strcmp(dstFileName, stdoutmark))
-            dstDir = UTIL_openParentDir(dstFileName, srcDir, srcFileName);
         dstFile = FIO_openDstFile(fCtx, prefs, dstDir, srcFileName,
                                   strcmp(srcFileName, stdinmark) ? srcFileStat : NULL,
                                   dstFileName, dstFilePermissions);
-        if (dstFile==NULL) goto cleanup;
+        if (dstFile==NULL) return 1;
         dstFd = fileno(dstFile);
         /* identity of the file just created : on failure, remove only that one */
         if (strcmp(dstFileName, stdoutmark))
@@ -3290,8 +3302,6 @@ static int FIO_decompressDstFile(FIO_ctx_t* const fCtx,
         }
     }
 
-cleanup:
-    UTIL_closeParentDir(dstDir, srcDir);
     return result;
 }
 
@@ -3306,6 +3316,7 @@ static int FIO_decompressSrcFile(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs
     FILE* srcFile;
     stat_t srcFileStat;
     int srcDir = -1;
+    int dstDir = -1;
     int result = 1;
     U64 fileSize = UTIL_FILESIZE_UNKNOWN;
 
@@ -3314,9 +3325,15 @@ static int FIO_decompressSrcFile(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs
         return 1;
     }
 
+    /* Bind both parents before opening a potentially blocking source. */
     if (strcmp(srcFileName, stdinmark))
         srcDir = UTIL_openParentDir(srcFileName, -1, NULL);
-    srcFile = FIO_openSrcFile(prefs, srcDir, srcFileName, &srcFileStat);
+    if (AIO_WritePool_getFile(ress.writeCtx) == NULL
+     && !prefs->testMode && strcmp(dstFileName, stdoutmark))
+        dstDir = UTIL_openParentDir(dstFileName, srcDir, srcFileName);
+    srcFile = FIO_openSrcFile(prefs, srcDir, srcFileName,
+                             fCtx->fileIdentities == NULL ? NULL : &fCtx->fileIdentities[fCtx->currFileIdx],
+                             &srcFileStat);
     if (srcFile==NULL) goto cleanup;
 
     /* Don't use AsyncIO for small files */
@@ -3332,7 +3349,7 @@ static int FIO_decompressSrcFile(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs
 
     AIO_ReadPool_setFile(ress.readCtx, srcFile);
 
-    result = FIO_decompressDstFile(fCtx, prefs, ress, srcDir, dstFileName, srcFileName, &srcFileStat);
+    result = FIO_decompressDstFile(fCtx, prefs, ress, dstDir, dstFileName, srcFileName, &srcFileStat);
 
     AIO_ReadPool_setFile(ress.readCtx, NULL);
 
@@ -3355,6 +3372,7 @@ static int FIO_decompressSrcFile(FIO_ctx_t* const fCtx, FIO_prefs_t* const prefs
             result = 1;
     }   }
 cleanup:
+    UTIL_closeParentDir(dstDir, srcDir);
     UTIL_closeParentDir(srcDir, -1);
     return result;
 }
@@ -3752,11 +3770,12 @@ FIO_analyzeFrames(fileInfo_t* info, FILE* const srcFile)
 
 
 static InfoError
-getFileInfo_fileConfirmed(fileInfo_t* info, const char* inFileName)
+getFileInfo_fileConfirmed(fileInfo_t* info, const char* inFileName,
+                          const UTIL_fileIdentity_t* expected)
 {
     InfoError status;
     stat_t srcFileStat;
-    FILE* const srcFile = FIO_openSrcFile(NULL, -1, inFileName, &srcFileStat);
+    FILE* const srcFile = FIO_openSrcFile(NULL, -1, inFileName, expected, &srcFileStat);
     ERROR_IF(srcFile == NULL, info_file_error, "Error: could not open source file %s", inFileName);
 
     info->compressedSize = UTIL_getFileSizeStat(&srcFileStat);
@@ -3773,11 +3792,12 @@ getFileInfo_fileConfirmed(fileInfo_t* info, const char* inFileName)
  * @return : InfoError status
  */
 static InfoError
-getFileInfo(fileInfo_t* info, const char* srcFileName)
+getFileInfo(fileInfo_t* info, const char* srcFileName,
+            const UTIL_fileIdentity_t* expected)
 {
     ERROR_IF(!UTIL_isRegularFile(srcFileName),
             info_file_error, "Error : %s is not a file", srcFileName);
-    return getFileInfo_fileConfirmed(info, srcFileName);
+    return getFileInfo_fileConfirmed(info, srcFileName, expected);
 }
 
 
@@ -3851,11 +3871,12 @@ static fileInfo_t FIO_addFInfo(fileInfo_t fi1, fileInfo_t fi2)
 }
 
 static int
-FIO_listFile(fileInfo_t* total, const char* inFileName, int displayLevel)
+FIO_listFile(fileInfo_t* total, const char* inFileName,
+             const UTIL_fileIdentity_t* expected, int displayLevel)
 {
     fileInfo_t info;
     memset(&info, 0, sizeof(info));
-    {   InfoError const error = getFileInfo(&info, inFileName);
+    {   InfoError const error = getFileInfo(&info, inFileName, expected);
         switch (error) {
             case info_frame_error:
                 /* display error, but provide output */
@@ -3885,8 +3906,10 @@ FIO_listFile(fileInfo_t* total, const char* inFileName, int displayLevel)
     }
 }
 
-int FIO_listMultipleFiles(unsigned numFiles, const char** filenameTable, int displayLevel)
+int FIO_listMultipleFiles(const FileNamesTable* filenames, int displayLevel)
 {
+    unsigned const numFiles = (unsigned)filenames->tableSize;
+    const char** const filenameTable = filenames->fileNames;
     /* ensure no specified input is stdin (needs fseek() capability) */
     {   unsigned u;
         for (u=0; u<numFiles;u++) {
@@ -3912,7 +3935,9 @@ int FIO_listMultipleFiles(unsigned numFiles, const char** filenameTable, int dis
         /* --list each file, and check for any error */
         {   unsigned u;
             for (u=0; u<numFiles;u++) {
-                error |= FIO_listFile(&total, filenameTable[u], displayLevel);
+                error |= FIO_listFile(&total, filenameTable[u],
+                                      filenames->fileIdentities == NULL ? NULL : &filenames->fileIdentities[u],
+                                      displayLevel);
         }   }
         if (numFiles > 1 && displayLevel <= 2) {   /* display total */
             UTIL_HumanReadableSize_t const compressed_hrs = UTIL_makeHumanReadableSize(total.compressedSize);

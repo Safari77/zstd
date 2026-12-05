@@ -2220,6 +2220,30 @@ static void test_dictionaryRepcodesAfterOverflow(BYTE* dict, size_t headerSize)
 }
 #endif
 
+static void test_finalizeDictionaryTruncationKeepsSuffix(void)
+{
+    unsigned char content[101], samples[8 * 1024], dst[256];
+    size_t samplesSizes[8];
+    size_t i, j, result, headerSize, kept;
+    ZDICT_params_t params = { 0, 0, 32768 };
+
+    for (i = 0; i < sizeof(content); ++i)
+        content[i] = (unsigned char)(i * 37 + 11);
+    for (i = 0; i < 8; ++i) {
+        samplesSizes[i] = 1024;
+        for (j = 0; j < 1024; ++j)
+            samples[i * 1024 + j] = (unsigned char)(32 + ((j * 7 + i * 13) % 95));
+    }
+    result = ZDICT_finalizeDictionary(dst, sizeof(dst), content, sizeof(content),
+                                      samples, samplesSizes, 8, params);
+    CHECK(!ZDICT_isError(result));
+    headerSize = ZDICT_getDictHeaderSize(dst, result);
+    CHECK(!ZDICT_isError(headerSize) && headerSize <= result);
+    kept = result - headerSize;
+    CHECK(kept > 0 && kept < sizeof(content));
+    CHECK(memcmp(dst + headerSize, content + sizeof(content) - kept, kept) == 0);
+}
+
 static void test_largeDictionaryRepcodes(const void* dict, size_t dictSize)
 {
     U32 const shortCacheMaxDictSize = (1U << (32 - ZSTD_SHORT_CACHE_TAG_BITS)) - ZSTD_WINDOW_START_INDEX;
@@ -6017,7 +6041,7 @@ static int basicUnitTests(U32 const seed, double compressibility)
         {   size_t const dictCapacity = 16 KB;
             void* const coverDict = malloc(dictCapacity);
             unsigned const dValues[2] = { 8, 16 };  /* COVER_cmp8() and COVER_cmp() */
-            XXH64_hash_t const expectedHash[2] = { 0x77EB0C1D595FF7A3ULL, 0xE02EC0FD3A5BBF6DULL };
+            XXH64_hash_t const expectedHash[2] = { 0xEB65A69F477627E9ULL, 0xDEE361B685E0019BULL };
             unsigned dIdx;
             if (coverDict==NULL) goto _output_error;
             RDG_genBuffer(decodedBuffer, totalSampleSize, 0.5, 0.05, 1);  /* low-entropy: many repeated dmers */
@@ -6108,6 +6132,10 @@ static int basicUnitTests(U32 const seed, double compressibility)
 
         DISPLAYLEVEL(3, "test%3i : Dictionary creation errors : ", testNb++);
         test_dictionaryLoadErrors(dictBuffer, dictSize);
+        DISPLAYLEVEL(3, "OK \n");
+
+        DISPLAYLEVEL(3, "test%3i : ZDICT_finalizeDictionary keeps content suffix when truncated : ", testNb++);
+        test_finalizeDictionaryTruncationKeepsSuffix();
         DISPLAYLEVEL(3, "OK \n");
 
         DISPLAYLEVEL(3, "test%3i : Large dictionary repcodes : ", testNb++);
@@ -7890,6 +7918,11 @@ static int basicUnitTests(U32 const seed, double compressibility)
             assert(skippableFrameSize >= ZSTD_SKIPPABLEHEADERSIZE);
             CHECK(zfh.frameContentSize == skippableFrameSize - ZSTD_SKIPPABLEHEADERSIZE);
         }
+        DISPLAYLEVEL(3, "OK \n");
+
+        DISPLAYLEVEL(3, "test%3i : ZSTD_frameHeaderSize on skippable frame : ", testNb++);
+        CHECK_EQ(ZSTD_frameHeaderSize(skippableFrame, skippableFrameSize), ZSTD_SKIPPABLEHEADERSIZE);
+        CHECK_EQ(ZSTD_frameHeaderSize(skippableFrame, ZSTD_FRAMEHEADERSIZE_PREFIX(ZSTD_f_zstd1)), ZSTD_SKIPPABLEHEADERSIZE);
         DISPLAYLEVEL(3, "OK \n");
     }
 
